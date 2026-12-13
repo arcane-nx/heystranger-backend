@@ -308,7 +308,7 @@ function loadConfig(overrides = {}) {
     ),
     reconnectGraceMs: parseIntOption(
       overrides.reconnectGraceMs ?? env.RECONNECT_GRACE_MS,
-      12000,
+      0,
       { min: 0, max: 60000, name: 'RECONNECT_GRACE_MS' }
     ),
     reconnectOfferMs: parseIntOption(
