@@ -20,19 +20,8 @@ function getSharedInterests(interestsA, interestSetB) {
 }
 
 /**
- * Check whether two preferred language selections are compatible prior to fallback.
- *
- * @param {string} langA
- * @param {string} langB
- * @returns {boolean}
- */
-function languagesCompatible(langA, langB) {
-  return langA === 'any' || langB === 'any' || langA === langB;
-}
-
-/**
- * Interest + language + silent trust-tier 1-on-1 matchmaking queue with indexed lookup,
- * timed fallback, mobile reconnect grace, and mutual reconnect support.
+ * Interest-priority + silent trust-tier 1-on-1 matchmaking queue with indexed lookup,
+ * timed random fallback, mobile reconnect grace, and mutual reconnect support.
  */
 class Matchmaker {
   /**
@@ -52,8 +41,6 @@ class Matchmaker {
     this.queue = new Map();
     /** @type {Map<string, Set<string>>} */
     this.interestIndex = new Map();
-    /** @type {Map<string, Set<string>>} */
-    this.languageIndex = new Map();
     /** @type {Set<string>} */
     this.fallbackQueue = new Set();
     this._seq = 0;
@@ -65,10 +52,9 @@ class Matchmaker {
    * @param {string} socketId
    * @param {string[]} [interests=[]]
    * @param {number} [now=Date.now()]
-   * @param {{ language?: string }} [options]
    * @returns {object}
    */
-  enqueue(socketId, interests = [], now = Date.now(), { language = 'any' } = {}) {
+  enqueue(socketId, interests = [], now = Date.now()) {
     const session = this.sessionStore.getSession(socketId);
     if (!session) {
       return { status: 'error', code: 'SESSION_NOT_FOUND', message: 'Session not found.' };
@@ -98,17 +84,12 @@ class Matchmaker {
 
     const normalizedInterests = [...interests];
     const interestSet = new Set(normalizedInterests);
-    const preferredLang = language || 'any';
     const immediateFallback =
-      (normalizedInterests.length === 0 && preferredLang === 'any') ||
-      this.config.interestFallbackMs === 0;
-
-    session.language = preferredLang;
+      normalizedInterests.length === 0 || this.config.interestFallbackMs === 0;
 
     const match = this._findBestCandidate(
       session,
       normalizedInterests,
-      preferredLang,
       immediateFallback,
       now
     );
@@ -122,7 +103,6 @@ class Matchmaker {
       seq: ++this._seq,
       interests: normalizedInterests,
       interestSet,
-      language: preferredLang,
       enqueuedAt: now,
       fallbackReady: immediateFallback,
       fallbackTimer: null,
@@ -145,19 +125,12 @@ class Matchmaker {
       status: 'waiting',
       queueSize: this.queue.size,
       interests: normalizedInterests,
-      language: preferredLang,
       fallbackInMs: immediateFallback ? 0 : this.config.interestFallbackMs,
     };
   }
 
   /**
    * Pair two specific idle/waiting sockets directly (used for 30s mutual reconnect).
-   *
-   * @param {string} socketIdA
-   * @param {string} socketIdB
-   * @param {string[]} [sharedInterests=[]]
-   * @param {number} [now=Date.now()]
-   * @returns {object|null}
    */
   pairSocketsDirectly(socketIdA, socketIdB, sharedInterests = [], now = Date.now()) {
     const sessionA = this.sessionStore.getSession(socketIdA);
@@ -199,10 +172,6 @@ class Matchmaker {
 
   /**
    * End an active chat session, reward healthy chats in trust score, and reset both to idle.
-   *
-   * @param {string} socketId
-   * @param {{ rewardTrust?: boolean, now?: number }} [options]
-   * @returns {{ roomId: string, partnerSocketId: string|null, sharedInterests: string[], peerA: string, peerB: string|null }|null}
    */
   endChat(socketId, { rewardTrust = true, now = Date.now() } = {}) {
     const session = this.sessionStore.getSession(socketId);
@@ -283,19 +252,12 @@ class Matchmaker {
       return null;
     }
 
-    const requeueResult = requeue
-      ? this.enqueue(socketId, session.interests, now, { language: session.language })
-      : null;
+    const requeueResult = requeue ? this.enqueue(socketId, session.interests, now) : null;
     return { ended, requeueResult };
   }
 
   /**
-   * Hold an active room open during a brief mobile network drop instead of ending it immediately.
-   *
-   * @param {string} socketId
-   * @param {number} graceMs
-   * @param {(info: { roomId: string, partnerSocketId: string|null }) => void} onExpire
-   * @returns {{ holding: boolean, roomId?: string, partnerSocketId?: string|null, resumeToken?: string }}
+   * Hold an active room open during a brief mobile network drop if graceMs > 0.
    */
   beginReconnectGrace(socketId, graceMs, onExpire) {
     if (!graceMs || graceMs <= 0) {
@@ -309,7 +271,6 @@ class Matchmaker {
     const room = this.sessionStore.rooms.get(session.roomId);
     const partner = this.sessionStore.getSession(session.partnerSocketId);
     if (!room || !partner || room.reconnectingSocketId) {
-      // If partner is already reconnecting too, end immediately.
       return { holding: false };
     }
 
@@ -346,7 +307,6 @@ class Matchmaker {
       partnerSocketId,
       peerKey,
       interests: [...session.interests],
-      language: session.language,
       expiresAt: Date.now() + graceMs,
       timer,
     });
@@ -356,11 +316,6 @@ class Matchmaker {
 
   /**
    * Resume a disconnected user back into their held room using a valid resumeToken.
-   *
-   * @param {string} newSocketId
-   * @param {string} resumeToken
-   * @param {number} [now=Date.now()]
-   * @returns {object|null}
    */
   resumeReconnectingSocket(newSocketId, resumeToken, now = Date.now()) {
     const newSession = this.sessionStore.getSession(newSocketId);
@@ -394,7 +349,6 @@ class Matchmaker {
       room.messageCountBySocket.set(newSocketId, prevCount);
     }
 
-    // Rebind active mini-game socket references if a game is in progress.
     if (room.game) {
       if (room.game.turnSocketId === pending.oldSocketId) {
         room.game.turnSocketId = newSocketId;
@@ -416,7 +370,6 @@ class Matchmaker {
     newSession.roomId = room.roomId;
     newSession.partnerSocketId = partner.socketId;
     newSession.interests = pending.interests;
-    newSession.language = pending.language;
 
     partner.partnerSocketId = newSocketId;
 
@@ -425,7 +378,6 @@ class Matchmaker {
       sharedInterests: room.sharedInterests || [],
       icebreaker: room.icebreaker || null,
       partnerSocketId: partner.socketId,
-      partnerLanguage: partner.language || 'any',
       partnerGeo: buildPartnerGeoSummary(newSession.geo, partner.geo),
       room,
     };
@@ -452,7 +404,6 @@ class Matchmaker {
     }
     this.queue.clear();
     this.interestIndex.clear();
-    this.languageIndex.clear();
     this.fallbackQueue.clear();
   }
 
@@ -469,14 +420,6 @@ class Matchmaker {
       }
       bucket.add(entry.socketId);
     }
-
-    let langBucket = this.languageIndex.get(entry.language);
-    if (!langBucket) {
-      langBucket = new Set();
-      this.languageIndex.set(entry.language, langBucket);
-    }
-    langBucket.add(entry.socketId);
-
     if (entry.fallbackReady) {
       this.fallbackQueue.add(entry.socketId);
     }
@@ -509,14 +452,6 @@ class Matchmaker {
       }
     }
 
-    const langBucket = this.languageIndex.get(entry.language);
-    if (langBucket) {
-      langBucket.delete(socketId);
-      if (langBucket.size === 0) {
-        this.languageIndex.delete(entry.language);
-      }
-    }
-
     return entry;
   }
 
@@ -538,7 +473,7 @@ class Matchmaker {
     }
 
     const now = Date.now();
-    const match = this._findBestCandidate(session, entry.interests, entry.language, true, now);
+    const match = this._findBestCandidate(session, entry.interests, true, now);
 
     if (match) {
       this._removeQueueEntry(socketId);
@@ -561,7 +496,6 @@ class Matchmaker {
     if (!this.config.allowSelfMatch && candidateSession.peerKey === callerSession.peerKey) {
       return false;
     }
-    // Isolate low-trust peers (spammers/rapid-skippers) into their own matchmaking pool.
     const candidateTier = this.sessionStore.getTrustTier(candidateSession.peerKey, now);
     if ((callerTier === 'low') !== (candidateTier === 'low')) {
       return false;
@@ -576,15 +510,14 @@ class Matchmaker {
   }
 
   /**
-   * Find the highest-scoring eligible candidate via inverted interest & language indexes,
-   * prioritizing shared interests, compatible language, and high-trust peers.
+   * Find the highest-scoring eligible candidate via inverted interest index,
+   * prioritizing shared interests and high-trust peers, then FIFO fallback.
    *
    * @private
    */
-  _findBestCandidate(callerSession, callerInterests, callerLanguage, callerFallbackReady, now) {
+  _findBestCandidate(callerSession, callerInterests, callerFallbackReady, now) {
     const callerTier = this.sessionStore.getTrustTier(callerSession.peerKey, now);
 
-    // Phase 1: Shared interest lookup
     if (callerInterests.length > 0) {
       const seenCandidates = new Set();
       let bestInterestMatch = null;
@@ -610,30 +543,20 @@ class Matchmaker {
             continue;
           }
 
-          const langCompat = languagesCompatible(callerLanguage, candidate.language);
-          if (!langCompat && !(callerFallbackReady && candidate.fallbackReady)) {
-            continue;
-          }
-
           const shared = getSharedInterests(callerInterests, candidate.interestSet);
           if (shared.length === 0) {
             continue;
           }
 
           const candidateTier = this.sessionStore.getTrustTier(candidateSession.peerKey, now);
-          const langScore = langCompat ? 1 : 0;
           const trustBonus = callerTier === 'high' && candidateTier === 'high' ? 1 : 0;
 
           if (
             !bestInterestMatch ||
             shared.length > bestInterestMatch.sharedInterests.length ||
             (shared.length === bestInterestMatch.sharedInterests.length &&
-              langScore > bestInterestMatch.langScore) ||
-            (shared.length === bestInterestMatch.sharedInterests.length &&
-              langScore === bestInterestMatch.langScore &&
               trustBonus > bestInterestMatch.trustBonus) ||
             (shared.length === bestInterestMatch.sharedInterests.length &&
-              langScore === bestInterestMatch.langScore &&
               trustBonus === bestInterestMatch.trustBonus &&
               candidate.seq < bestInterestMatch.candidate.seq)
           ) {
@@ -641,7 +564,6 @@ class Matchmaker {
               candidate,
               candidateSession,
               sharedInterests: shared,
-              langScore,
               trustBonus,
             };
           }
@@ -653,48 +575,6 @@ class Matchmaker {
       }
     }
 
-    // Phase 2: Same-language lookup when user picked a preferred language (and has no interest lock)
-    if (callerLanguage !== 'any' && (callerInterests.length === 0 || callerFallbackReady)) {
-      const langCandidates = [
-        ...(this.languageIndex.get(callerLanguage) || []),
-        ...(this.languageIndex.get('any') || []),
-      ];
-      let bestLangMatch = null;
-      for (const candidateId of langCandidates) {
-        if (candidateId === callerSession.socketId) {
-          continue;
-        }
-        const candidate = this.queue.get(candidateId);
-        if (!candidate) {
-          continue;
-        }
-        if (candidate.interests.length > 0 && !candidate.fallbackReady) {
-          continue;
-        }
-        const candidateSession = this.sessionStore.getSession(candidateId);
-        if (!this._isCandidateEligible(callerSession, callerTier, candidateSession, now)) {
-          continue;
-        }
-        const exactLang = candidate.language === callerLanguage ? 1 : 0;
-        if (
-          !bestLangMatch ||
-          exactLang > bestLangMatch.exactLang ||
-          (exactLang === bestLangMatch.exactLang && candidate.seq < bestLangMatch.candidate.seq)
-        ) {
-          bestLangMatch = {
-            candidate,
-            candidateSession,
-            sharedInterests: [],
-            exactLang,
-          };
-        }
-      }
-      if (bestLangMatch) {
-        return bestLangMatch;
-      }
-    }
-
-    // Phase 3: FIFO random fallback
     if (callerFallbackReady) {
       let bestFallback = null;
       for (const candidateId of this.fallbackQueue) {
@@ -710,7 +590,6 @@ class Matchmaker {
           continue;
         }
         const candidateTier = this.sessionStore.getTrustTier(candidateSession.peerKey, now);
-        // Prefer high-trust partner for high-trust caller if one is waiting; otherwise FIFO.
         if (callerTier === 'high' && candidateTier === 'high') {
           return { candidate, candidateSession, sharedInterests: [] };
         }
@@ -783,8 +662,6 @@ class Matchmaker {
       partnerB: sessionB,
       partnerGeoForA: buildPartnerGeoSummary(sessionA.geo, sessionB.geo),
       partnerGeoForB: buildPartnerGeoSummary(sessionB.geo, sessionA.geo),
-      partnerLanguageForA: sessionB.language || 'any',
-      partnerLanguageForB: sessionA.language || 'any',
     };
   }
 }
@@ -792,5 +669,4 @@ class Matchmaker {
 module.exports = {
   Matchmaker,
   getSharedInterests,
-  languagesCompatible,
 };

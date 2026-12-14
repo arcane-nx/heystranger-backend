@@ -5,6 +5,7 @@ const ALLOWED_REPORT_REASONS = new Set([
   'inappropriate',
   'other',
 ]);
+const ALLOWED_REACTIONS = new Set(['❤️', '😂', '👍', '😮']);
 const ALLOWED_LANGUAGES = new Set([
   'any',
   'en',
@@ -248,14 +249,39 @@ function validateLanguage(raw) {
   return { valid: true, language: primary };
 }
 
+/**
+ * Validate a 1-tap message reaction payload.
+ *
+ * @param {unknown} payload
+ * @returns {{ valid: boolean, messageId?: string, emoji?: string, error?: string }}
+ */
+function validateReaction(payload) {
+  if (!isPlainObject(payload)) {
+    return { valid: false, error: 'Invalid reaction payload.' };
+  }
+  if (typeof payload.messageId !== 'string') {
+    return { valid: false, error: 'messageId must be a string.' };
+  }
+  const messageId = stripControlChars(payload.messageId).trim();
+  if (!messageId || messageId.length > 64) {
+    return { valid: false, error: 'messageId must be between 1 and 64 characters.' };
+  }
+  if (typeof payload.emoji !== 'string' || !ALLOWED_REACTIONS.has(payload.emoji)) {
+    return { valid: false, error: 'Unsupported reaction emoji.' };
+  }
+  return { valid: true, messageId, emoji: payload.emoji };
+}
+
 module.exports = {
   ALLOWED_RECEIPT_STATUSES,
   ALLOWED_REPORT_REASONS,
+  ALLOWED_REACTIONS,
   ALLOWED_LANGUAGES,
   isPlainObject,
   stripControlChars,
   validateRoomId,
   validateLanguage,
+  validateReaction,
   normalizeInterests,
   validateChatMessage,
   validateReceipt,

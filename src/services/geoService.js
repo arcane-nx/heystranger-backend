@@ -1,5 +1,7 @@
+const net = require('node:net');
+
 // Compact representative country metadata (name, lat, lon, default IANA timezone).
-// Used with trusted proxy geo headers (e.g. Cloudflare CF-IPCountry / Vercel) — zero external API calls.
+// Used with trusted proxy geo headers (Cloudflare/Vercel) and optional non-blocking IP fallback on Heroku.
 const COUNTRY_META = {
   US: ['United States', 39.8, -98.6, 'America/New_York'],
   GB: ['United Kingdom', 54.0, -2.0, 'Europe/London'],
@@ -58,6 +60,9 @@ const COUNTRY_META = {
   IL: ['Israel', 31.0, 34.9, 'Asia/Jerusalem'],
 };
 
+const GEO_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const GEO_CACHE_MAX_ENTRIES = 20000;
+
 /**
  * Convert an ISO-3166 alpha-2 country code into its Unicode flag emoji.
  *
@@ -76,12 +81,6 @@ function countryCodeToFlag(code) {
 
 /**
  * Compute Haversine distance in kilometers rounded to the nearest 100 km for privacy.
- *
- * @param {number} lat1
- * @param {number} lon1
- * @param {number} lat2
- * @param {number} lon2
- * @returns {number}
  */
 function approxDistanceKm(lat1, lon1, lat2, lon2) {
   const toRad = (deg) => (deg * Math.PI) / 180;
@@ -99,12 +98,69 @@ function approxDistanceKm(lat1, lon1, lat2, lon2) {
 }
 
 /**
+ * Return true if an IP is loopback, link-local, or private (RFC 1918 / RFC 4193).
+ *
+ * @param {string} ip
+ * @returns {boolean}
+ */
+function isPrivateOrLocalIp(ip) {
+  if (!ip || typeof ip !== 'string') {
+    return true;
+  }
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+    return false;
+  }
+  const lower = ip.toLowerCase();
+  if (
+    lower === '::1' ||
+    lower === '0000:0000:0000:0000:0000:0000:0000:0001' ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd') ||
+    lower.startsWith('fe80')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Build a normalized geo record from an ISO country code + optional coords/timezone.
+ */
+function buildGeoRecord(code, { countryName, lat, lon, timezone } = {}) {
+  const upper = typeof code === 'string' ? code.trim().toUpperCase() : '';
+  if (!/^[A-Z]{2}$/.test(upper) || upper === 'XX' || upper === 'T1') {
+    return null;
+  }
+  const meta = COUNTRY_META[upper];
+  return {
+    countryCode: upper,
+    countryName:
+      typeof countryName === 'string' && countryName.trim()
+        ? countryName.trim()
+        : meta
+          ? meta[0]
+          : upper,
+    flag: countryCodeToFlag(upper),
+    lat: Number.isFinite(lat) ? lat : meta ? meta[1] : null,
+    lon: Number.isFinite(lon) ? lon : meta ? meta[2] : null,
+    timezone:
+      typeof timezone === 'string' && timezone.trim().length > 0 && timezone.trim().length <= 64
+        ? timezone.trim()
+        : meta
+          ? meta[3]
+          : null,
+  };
+}
+
+/**
  * Extract coarse, privacy-safe geo context from trusted reverse-proxy headers.
  * Only trusted when trustProxyHops > 0 so direct clients cannot forge headers.
- *
- * @param {object} handshake
- * @param {number} trustProxyHops
- * @returns {{ countryCode: string, countryName: string, flag: string, lat: number|null, lon: number|null, timezone: string|null }|null}
  */
 function extractClientGeo(handshake, trustProxyHops = 0) {
   if (!trustProxyHops || trustProxyHops <= 0 || !handshake || !handshake.headers) {
@@ -121,41 +177,134 @@ function extractClientGeo(handshake, trustProxyHops = 0) {
     return null;
   }
 
-  const code = rawCode.trim().toUpperCase();
-  if (!/^[A-Z]{2}$/.test(code) || code === 'XX' || code === 'T1') {
-    return null;
-  }
-
-  const meta = COUNTRY_META[code];
   const headerLat = Number(headers['cf-iplatitude'] ?? headers['x-vercel-ip-latitude']);
   const headerLon = Number(headers['cf-iplongitude'] ?? headers['x-vercel-ip-longitude']);
-  const lat = Number.isFinite(headerLat) ? headerLat : meta ? meta[1] : null;
-  const lon = Number.isFinite(headerLon) ? headerLon : meta ? meta[2] : null;
-
   const rawTz = headers['cf-timezone'] || headers['x-vercel-ip-timezone'];
-  const timezone =
-    typeof rawTz === 'string' && rawTz.trim().length > 0 && rawTz.trim().length <= 64
-      ? rawTz.trim()
-      : meta
-        ? meta[3]
-        : null;
 
-  return {
-    countryCode: code,
-    countryName: meta ? meta[0] : code,
-    flag: countryCodeToFlag(code),
-    lat,
-    lon,
-    timezone,
-  };
+  return buildGeoRecord(rawCode, {
+    lat: Number.isFinite(headerLat) ? headerLat : undefined,
+    lon: Number.isFinite(headerLon) ? headerLon : undefined,
+    timezone: typeof rawTz === 'string' ? rawTz : undefined,
+  });
+}
+
+/**
+ * Bounded, 24h-cached non-blocking GeoIP fallback for hosts without proxy geo headers (e.g. Heroku).
+ * Caches by ephemeral peerKey (never stores raw IP addresses).
+ */
+class GeoLookupService {
+  /**
+   * @param {{ enabled?: boolean, timeoutMs?: number, fetchImpl?: typeof fetch }} [options]
+   */
+  constructor({ enabled = true, timeoutMs = 1500, fetchImpl } = {}) {
+    this.enabled = enabled;
+    this.timeoutMs = timeoutMs;
+    this.fetchImpl = fetchImpl || globalThis.fetch;
+    /** @type {Map<string, { geo: object|null, expiresAt: number }>} */
+    this.cache = new Map();
+    /** @type {Map<string, Promise<object|null>>} */
+    this.inflight = new Map();
+  }
+
+  /**
+   * Return cached geo for peerKey synchronously if available.
+   */
+  getCached(peerKey, now = Date.now()) {
+    const entry = this.cache.get(peerKey);
+    if (!entry) {
+      return undefined;
+    }
+    if (entry.expiresAt <= now) {
+      this.cache.delete(peerKey);
+      return undefined;
+    }
+    return entry.geo;
+  }
+
+  /**
+   * Resolve coarse country-level geo for a public IP without blocking connections.
+   *
+   * @param {string} ip
+   * @param {string} peerKey
+   * @returns {Promise<object|null>}
+   */
+  async lookup(ip, peerKey) {
+    if (!this.enabled || typeof this.fetchImpl !== 'function' || isPrivateOrLocalIp(ip)) {
+      return null;
+    }
+
+    const cached = this.getCached(peerKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const existing = this.inflight.get(peerKey);
+    if (existing) {
+      return existing;
+    }
+
+    const task = this._fetchFromProvider(ip)
+      .then((geo) => {
+        this._setCache(peerKey, geo);
+        return geo;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.inflight.delete(peerKey);
+      });
+
+    this.inflight.set(peerKey, task);
+    return task;
+  }
+
+  /**
+   * @private
+   */
+  _setCache(peerKey, geo) {
+    this.cache.set(peerKey, { geo, expiresAt: Date.now() + GEO_CACHE_TTL_MS });
+    while (this.cache.size > GEO_CACHE_MAX_ENTRIES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+    }
+  }
+
+  /**
+   * @private
+   */
+  async _fetchFromProvider(ip) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await this.fetchImpl(
+        `https://ipwho.is/${encodeURIComponent(ip)}?fields=success,country,country_code,latitude,longitude,timezone`,
+        {
+          method: 'GET',
+          headers: { 'User-Agent': 'HeyStranger/1.0' },
+          signal: controller.signal,
+        }
+      );
+      if (!res.ok) {
+        return null;
+      }
+      const data = await res.json();
+      if (!data || data.success !== true || !data.country_code) {
+        return null;
+      }
+      return buildGeoRecord(data.country_code, {
+        countryName: data.country,
+        lat: Number(data.latitude),
+        lon: Number(data.longitude),
+        timezone: data.timezone && typeof data.timezone.id === 'string' ? data.timezone.id : undefined,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /**
  * Build public partner geo summary for match:found (never exposes exact lat/lon).
- *
- * @param {object|null} viewerGeo
- * @param {object|null} partnerGeo
- * @returns {{ countryCode: string, countryName: string, flag: string, timezone: string|null, approxDistanceKm: number|null }|null}
  */
 function buildPartnerGeoSummary(viewerGeo, partnerGeo) {
   if (!partnerGeo) {
@@ -191,6 +340,8 @@ module.exports = {
   COUNTRY_META,
   countryCodeToFlag,
   approxDistanceKm,
+  isPrivateOrLocalIp,
   extractClientGeo,
+  GeoLookupService,
   buildPartnerGeoSummary,
 };

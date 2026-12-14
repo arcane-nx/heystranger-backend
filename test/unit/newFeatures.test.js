@@ -5,9 +5,11 @@ const { checkMessageSpam, fingerprintOpener } = require('../../src/utils/spamFil
 const { pickIcebreaker } = require('../../src/services/icebreakers');
 const {
   extractClientGeo,
+  GeoLookupService,
   buildPartnerGeoSummary,
   countryCodeToFlag,
 } = require('../../src/services/geoService');
+const { validateReaction } = require('../../src/utils/validation');
 const {
   createGame,
   applyGameMove,
@@ -150,29 +152,56 @@ describe('Spam filter, icebreakers, geo, games, Turnstile, trust-tier & language
     assert.equal(tr.detectedLang, 'en');
   });
 
-  it('isolates low-trust peers from normal users and prioritizes matching languages', () => {
+  it('isolates low-trust peers, caches Heroku GeoIP fallback, and validates reactions', async () => {
     const config = loadConfig({ interestFallbackMs: 5000 });
     const store = new SessionStore();
     const mm = new Matchmaker({ sessionStore: store, config });
 
     store.createSession('good1', 'pGood1');
     store.createSession('bad1', 'pBad1');
-    store.createSession('es1', 'pEs1');
-    store.createSession('es2', 'pEs2');
 
     // Drop bad1 into low-trust tier (-5)
     store.adjustTrustScore('pBad1', -5, 100);
     mm.enqueue('bad1', [], 101);
-    const goodWait = mm.enqueue('good1', [], 102, { language: 'en' });
+    const goodWait = mm.enqueue('good1', [], 102);
     // Normal user is NOT matched with low-trust spammer!
     assert.equal(goodWait.status, 'waiting');
-
-    // Spanish speakers match each other (bypassing English waiter good1)
-    mm.enqueue('es1', [], 200, { language: 'es' });
-    const esMatch = mm.enqueue('es2', [], 201, { language: 'es' });
-    assert.equal(esMatch.status, 'matched');
-    assert.equal(esMatch.partnerB.socketId, 'es1');
-
     mm.shutdown();
+
+    // GeoLookupService skips private IPs and caches public lookups by peerKey
+    let fetchCalls = 0;
+    const geoSvc = new GeoLookupService({
+      enabled: true,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            country: 'Brazil',
+            country_code: 'BR',
+            latitude: -23.5,
+            longitude: -46.6,
+            timezone: { id: 'America/Sao_Paulo' },
+          }),
+        };
+      },
+    });
+    assert.equal(await geoSvc.lookup('127.0.0.1', 'localPeer'), null);
+    assert.equal(fetchCalls, 0);
+
+    const br = await geoSvc.lookup('177.12.34.56', 'peerBR');
+    assert.equal(br.countryCode, 'BR');
+    assert.equal(br.countryName, 'Brazil');
+    assert.equal(fetchCalls, 1);
+
+    // Second lookup hits in-memory cache
+    const brCached = await geoSvc.lookup('177.12.34.56', 'peerBR');
+    assert.equal(brCached.countryCode, 'BR');
+    assert.equal(fetchCalls, 1);
+
+    // Reaction validation
+    assert.equal(validateReaction({ messageId: 'm1', emoji: '❤️' }).valid, true);
+    assert.equal(validateReaction({ messageId: 'm1', emoji: '💩' }).valid, false);
   });
 });

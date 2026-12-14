@@ -10,6 +10,7 @@ const { Matchmaker } = require('./services/matchmaker');
 const { ModerationService } = require('./services/moderationService');
 const { TurnstileService } = require('./services/turnstileService');
 const { TranslationService } = require('./services/translationService');
+const { GeoLookupService } = require('./services/geoService');
 const { attachOptionalRedisAdapter } = require('./services/redisAdapter');
 const { createHealthRouter } = require('./routes/health');
 const { registerChatHandlers } = require('./sockets/chatHandler');
@@ -43,7 +44,7 @@ function securityHeadersMiddleware(config) {
  * @returns {object}
  */
 function createApp(configOverrides = {}) {
-  const { onReport, fetchImpl, ...rawConfigOverrides } = configOverrides;
+  const { onReport, fetchImpl, geoLookupEnabled, ...rawConfigOverrides } = configOverrides;
   const config = loadConfig(rawConfigOverrides);
   const sessionStore = new SessionStore({
     maxTrackedPeers: config.maxTrackedPeers,
@@ -62,6 +63,10 @@ function createApp(configOverrides = {}) {
     apiUrl: config.translateApiUrl,
     apiKey: config.translateApiKey,
     timeoutMs: config.translateTimeoutMs,
+    fetchImpl,
+  });
+  const geoLookupService = new GeoLookupService({
+    enabled: geoLookupEnabled ?? config.nodeEnv !== 'test',
     fetchImpl,
   });
 
@@ -161,6 +166,7 @@ function createApp(configOverrides = {}) {
     moderationService,
     turnstileService,
     translationService,
+    geoLookupService,
   });
 
   /**

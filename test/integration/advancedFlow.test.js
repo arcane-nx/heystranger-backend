@@ -138,10 +138,16 @@ describe('HeyStranger advanced features integration', () => {
     const linkErr = await linkErrP;
     assert.equal(linkErr.code, 'LINKS_RESTRICTED');
 
-    // Valid message + on-demand translation
+    // Valid message + 1-tap reaction + on-demand translation
     const bMsgP = waitForEvent(b, 'chat:message');
     a.emit('chat:message', { roomId, clientMsgId: 'm1', text: 'Hello!' });
     const bMsg = await bMsgP;
+
+    const aReactP = waitForEvent(a, 'chat:react');
+    b.emit('chat:react', { roomId, messageId: bMsg.messageId, emoji: '❤️' });
+    const reactEvt = await aReactP;
+    assert.equal(reactEvt.messageId, bMsg.messageId);
+    assert.equal(reactEvt.emoji, '❤️');
 
     const translatedP = waitForEvent(b, 'chat:translated');
     b.emit('chat:translate', {

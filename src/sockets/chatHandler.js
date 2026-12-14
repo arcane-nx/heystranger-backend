@@ -13,6 +13,7 @@ const {
   normalizeInterests,
   validateRoomId,
   validateLanguage,
+  validateReaction,
   validateChatMessage,
   validateReceipt,
   validateReport,
@@ -78,6 +79,7 @@ function registerChatHandlers({
   moderationService,
   turnstileService,
   translationService,
+  geoLookupService,
 }) {
   let statsTimer = null;
   let lastBroadcastStats = null;
@@ -253,6 +255,7 @@ function registerChatHandlers({
 
       socket.data.peerKey = peerKey;
       socket.data.geo = extractClientGeo(socket.handshake, config.trustProxyHops);
+      socket.data.clientIp = ip;
       socket.data.pendingSlotActive = true;
 
       if (socket.conn && typeof socket.conn.once === 'function') {
@@ -274,10 +277,31 @@ function registerChatHandlers({
     const consumePendingSlot = Boolean(socket.data.pendingSlotActive);
     socket.data.pendingSlotActive = false;
 
+    const initialGeo =
+      socket.data.geo ||
+      (geoLookupService ? geoLookupService.getCached(socket.data.peerKey) || null : null);
+
     const session = sessionStore.createSession(socket.id, socket.data.peerKey, Date.now(), {
       consumePendingSlot,
-      geo: socket.data.geo || null,
+      geo: initialGeo,
     });
+
+    // Non-blocking GeoIP fallback for hosts without CF/Vercel geo headers (e.g. Heroku).
+    const lookupIp = socket.data.clientIp;
+    socket.data.clientIp = null;
+    if (!initialGeo && lookupIp && geoLookupService) {
+      geoLookupService
+        .lookup(lookupIp, socket.data.peerKey)
+        .then((resolvedGeo) => {
+          if (resolvedGeo) {
+            const liveSession = sessionStore.getSession(socket.id);
+            if (liveSession && !liveSession.geo) {
+              liveSession.geo = resolvedGeo;
+            }
+          }
+        })
+        .catch(() => {});
+    }
 
     socket.emit('session:ready', { resumeToken: session.resumeToken });
     socket.emit('stats:online', sessionStore.getPublicStats());
@@ -335,16 +359,7 @@ function registerChatHandlers({
         return;
       }
 
-      const rawLanguage = isPlainObject(payload) ? payload.language : undefined;
-      const parsedLang = validateLanguage(rawLanguage);
-      if (!parsedLang.valid) {
-        emitError(socket, 'INVALID_PAYLOAD', parsedLang.error);
-        return;
-      }
-
-      const result = matchmaker.enqueue(socket.id, parsed.interests, Date.now(), {
-        language: parsedLang.language,
-      });
+      const result = matchmaker.enqueue(socket.id, parsed.interests, Date.now());
       emitEnqueueOutcome(socket, result);
     });
 
@@ -479,6 +494,34 @@ function registerChatHandlers({
         roomId: sessionObj.roomId,
         messageId: parsed.messageId,
         status: parsed.status,
+      });
+    });
+
+    safeOn(socket, 'chat:react', (payload) => {
+      if (!consumeLimit(socket, 'receipt')) {
+        return;
+      }
+
+      const sessionObj = requireActiveRoom(socket, payload, { silentIfNotInChat: true });
+      if (!sessionObj) {
+        return;
+      }
+
+      const parsed = validateReaction(payload);
+      if (!parsed.valid) {
+        emitError(socket, 'INVALID_PAYLOAD', parsed.error);
+        return;
+      }
+
+      if (!sessionStore.hasRoomMessageId(sessionObj.roomId, parsed.messageId)) {
+        emitError(socket, 'INVALID_PAYLOAD', 'Unknown messageId for active room.');
+        return;
+      }
+
+      io.to(sessionObj.partnerSocketId).emit('chat:react', {
+        roomId: sessionObj.roomId,
+        messageId: parsed.messageId,
+        emoji: parsed.emoji,
       });
     });
 
